@@ -208,10 +208,12 @@ esp_err_t jrnl_log_erase(esp_jrnl_instance_t *inst_ptr,
 /**
  * @brief Read a byte range from the target volume, overlaying any open-transaction records.
  *
- * Always starts with a bottom-device read of [@c src_addr, @c src_addr + @c len). When a
- * transaction is open, later journaled WRITE/ERASE records that overlap the range replace
- * that slice (erase fills @c default_val_after_erase). Used by both @c esp_jrnl_read and
- * the journaled BDL read op so FatFS read-modify-write sees its own uncommitted writes.
+ * Acquires @c trans_lock across both the bottom-device read of [@c src_addr, @c src_addr + @c len)
+ * and the open-transaction overlay so a concurrent COMMIT/CANCEL/replay cannot race the base read
+ * or expose a half-replayed sector. When @c status == @c ESP_JRNL_STATUS_TRANS_OPEN, later
+ * journaled WRITE/ERASE records that overlap the range replace that slice (erase fills
+ * @c default_val_after_erase). Used by both @c esp_jrnl_read and the journaled BDL read op so
+ * FatFS read-modify-write sees its own uncommitted writes.
  */
 esp_err_t jrnl_log_read(esp_jrnl_instance_t *inst_ptr,
                         uint8_t *dest,
