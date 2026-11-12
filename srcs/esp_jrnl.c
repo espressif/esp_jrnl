@@ -1473,10 +1473,9 @@ esp_err_t esp_jrnl_write(const esp_jrnl_handle_t handle, const uint8_t *buff, co
     return jrnl_inst_log_or_implicit(inst_ptr, buff, sector, count);
 }
 
-//public reading API (redirection to wl_read)
 esp_err_t esp_jrnl_read(const esp_jrnl_handle_t handle, uint32_t sector, uint8_t *dest, uint32_t count)
 {
-    if (dest == NULL) {
+    if (dest == NULL || count == 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -1488,10 +1487,16 @@ esp_err_t esp_jrnl_read(const esp_jrnl_handle_t handle, uint32_t sector, uint8_t
     esp_jrnl_instance_t* inst_ptr = s_jrnl_instance_ptrs[handle];
     uint32_t sector_size = inst_ptr->master.volume.disk_sector_size;
 
-    //boundary check
-    if ((sector + count) >= inst_ptr->master.store_volume_offset_sector) {
+    /* File system owns sectors 0 .. store_volume_offset_sector - 1;
+     * reading the last sector has sector + count == store_volume_offset_sector. */
+    if ((uint64_t)sector + count > inst_ptr->master.store_volume_offset_sector) {
         return ESP_ERR_INVALID_SIZE;
     }
 
-    return jrnl_log_read(inst_ptr, dest, (uint64_t)sector * sector_size, count * sector_size);
+    const uint64_t byte_len = (uint64_t)count * sector_size;
+    if (byte_len > SIZE_MAX) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    return jrnl_log_read(inst_ptr, dest, (uint64_t)sector * sector_size, (size_t)byte_len);
 }
