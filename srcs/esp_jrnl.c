@@ -176,10 +176,132 @@ static inline void jrnl_delete_instance(esp_jrnl_instance_t* inst_ptr)
     jrnl_instance_destroy(inst_ptr);
 }
 
+/* Version 2 is the 1.1.0 layout: same fields, no checksum. Version 3 appends a CRC32. */
+#define JRNL_STORE_FORMAT_VERSION_NO_CRC    2
+
+static uint32_t jrnl_master_crc(const esp_jrnl_master_t *master)
+{
+    return esp_crc32_le(UINT32_MAX, (const uint8_t *)master, sizeof(*master));
+}
+
+static bool jrnl_master_status_known(esp_jrnl_trans_status_t status)
+{
+    switch (status) {
+    case ESP_JRNL_STATUS_FS_INIT:
+    case ESP_JRNL_STATUS_TRANS_READY:
+    case ESP_JRNL_STATUS_TRANS_OPEN:
+    case ESP_JRNL_STATUS_TRANS_COMMIT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* A sector that was erased mid-program is 0xFF past the programmed prefix. A finished
+ * record has a real sector size, volume size, status and next_free_sector.
+ */
+static bool jrnl_master_looks_programmed(const esp_jrnl_master_t *master)
+{
+    if (master->volume.disk_sector_size == 0 || master->volume.disk_sector_size == (size_t)-1) {
+        return false;
+    }
+    if (master->volume.volume_size == 0 || master->volume.volume_size == UINT64_MAX) {
+        return false;
+    }
+    if (master->store_size_sectors < JRNL_MIN_STORE_SIZE || master->store_size_sectors == UINT32_MAX) {
+        return false;
+    }
+    if (master->next_free_sector == UINT32_MAX || master->next_free_sector >= master->store_size_sectors) {
+        return false;
+    }
+    if (master->store_volume_offset_sector == UINT64_MAX) {
+        return false;
+    }
+    return jrnl_master_status_known(master->status);
+}
+
+static bool jrnl_master_geometry_matches(const esp_jrnl_master_t *master, uint64_t volume_size,
+                                        size_t sector_size, size_t store_size_sectors)
+{
+    if (sector_size == 0 || volume_size / sector_size < store_size_sectors) {
+        return false;
+    }
+    return master->volume.volume_size == volume_size &&
+           master->volume.disk_sector_size == sector_size &&
+           master->store_size_sectors == store_size_sectors &&
+           master->store_volume_offset_sector == (volume_size / sector_size) - store_size_sectors;
+}
+
+static bool jrnl_master_crc_matches(const uint8_t *sector, size_t sector_size, const esp_jrnl_master_t *master)
+{
+    if (sector_size < sizeof(*master) + sizeof(uint32_t)) {
+        return false;
+    }
+    uint32_t stored = 0;
+    memcpy(&stored, sector + sizeof(*master), sizeof(stored));
+    return stored == jrnl_master_crc(master);
+}
+
+/* USE: replay or keep. DISCARD: torn write, rewrite an empty master.
+ * MISMATCH: a finished record for a different configuration. UNSUPPORTED: a newer version.
+ */
+typedef enum {
+    JRNL_MASTER_USE = 0,
+    JRNL_MASTER_DISCARD,
+    JRNL_MASTER_MISMATCH,
+    JRNL_MASTER_UNSUPPORTED,
+} jrnl_master_decision_t;
+
+static jrnl_master_decision_t jrnl_classify_master(const uint8_t *sector, size_t sector_size,
+                                                  const esp_jrnl_master_t *master,
+                                                  uint64_t volume_size, size_t cfg_sector_size,
+                                                  size_t store_size_sectors)
+{
+    const bool geometry_ok = jrnl_master_geometry_matches(master, volume_size, cfg_sector_size, store_size_sectors);
+    const bool programmed = jrnl_master_looks_programmed(master);
+
+    if (master->format_version == JRNL_STORE_FORMAT_VERSION) {
+        if (!jrnl_master_crc_matches(sector, sector_size, master)) {
+            return JRNL_MASTER_DISCARD;
+        }
+        return geometry_ok ? JRNL_MASTER_USE : JRNL_MASTER_MISMATCH;
+    }
+    if (master->format_version == JRNL_STORE_FORMAT_VERSION_NO_CRC) {
+        if (geometry_ok && programmed) {
+            return JRNL_MASTER_USE;
+        }
+        return programmed ? JRNL_MASTER_MISMATCH : JRNL_MASTER_DISCARD;
+    }
+    if (master->format_version == 0 || master->format_version == UINT32_MAX || !programmed) {
+        return JRNL_MASTER_DISCARD;
+    }
+    return JRNL_MASTER_UNSUPPORTED;
+}
+
 static inline esp_err_t jrnl_update_master(esp_jrnl_instance_t* jrnl, const esp_jrnl_master_t* master)
 {
     ESP_LOGD(TAG, "Updating jrnl master record (status: %s)", jrnl_status_to_str(jrnl->master.status));
-    return jrnl_write_internal(jrnl, (const uint8_t*)master, jrnl->master.store_size_sectors - 1, 1);
+
+    const size_t sector_size = jrnl->master.volume.disk_sector_size;
+    if (sector_size < sizeof(*master) + sizeof(uint32_t)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    /* The master is one sector. Writing sizeof(master) bytes from the struct itself
+     * would read off the end of the object. The CRC sits immediately after the struct;
+     * the rest of the sector stays 0.
+     */
+    uint8_t *sector = calloc(1, sector_size);
+    if (sector == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(sector, master, sizeof(*master));
+    const uint32_t crc = jrnl_master_crc(master);
+    memcpy(sector + sizeof(*master), &crc, sizeof(crc));
+
+    const esp_err_t err = jrnl_write_internal(jrnl, sector, jrnl->master.store_size_sectors - 1, 1);
+    free(sector);
+    return err;
 }
 
 /* reset the JRNL master record for given instance
@@ -739,37 +861,49 @@ esp_err_t jrnl_instance_create(const esp_jrnl_config_t *user_cfg,
              (unsigned long long)(volume_size - sector_size));
 
     esp_err_t err = ESP_OK;
+    uint8_t *master_sector = NULL;
 
     do {
         bool need_fresh_journal = user_cfg->force_fs_format || user_cfg->overwrite_existing;
 
         if (!need_fresh_journal) {
             /* master record is the last sector of the volume */
-            err = jrnl_read_raw(jrnl, volume_size - sector_size, (void*)&jrnl->master, sizeof(esp_jrnl_master_t));
+            master_sector = calloc(1, sector_size);
+            if (master_sector == NULL) {
+                err = ESP_ERR_NO_MEM;
+                break;
+            }
+            err = jrnl_read_raw(jrnl, volume_size - sector_size, master_sector, sector_size);
             if (unlikely(err != ESP_OK)) {
                 ESP_LOGE(TAG, "Failed to read journal master record from disk (err 0x%08X)", err);
                 break;
             }
+            memcpy(&jrnl->master, master_sector, sizeof(jrnl->master));
 
             if (jrnl->master.jrnl_magic_mark == JRNL_STORE_MARKER) {
-                ESP_LOGV(TAG, "Found valid journal record, verifying consistency...");
+                ESP_LOGV(TAG, "Found journal record, verifying consistency...");
+                const jrnl_master_decision_t decision = jrnl_classify_master(
+                    master_sector, sector_size, &jrnl->master, volume_size, sector_size,
+                    user_cfg->store_size_sectors);
 
-                if (jrnl->master.format_version != JRNL_STORE_FORMAT_VERSION) {
+                if (decision == JRNL_MASTER_MISMATCH) {
+                    ESP_LOGE(TAG, "Journaling configuration inconsistent with found jrnl master record (record corrupted?)");
+                    err = ESP_ERR_INVALID_STATE;
+                    break;
+                }
+                if (decision == JRNL_MASTER_UNSUPPORTED) {
                     ESP_LOGE(TAG, "Unsupported journal store format version %" PRIu32 " (expected %u)",
                              jrnl->master.format_version, (unsigned)JRNL_STORE_FORMAT_VERSION);
                     err = ESP_ERR_INVALID_STATE;
                     break;
                 }
-
-                if (!(volume_size == jrnl->master.volume.volume_size &&
-                      sector_size == jrnl->master.volume.disk_sector_size &&
-                      user_cfg->store_size_sectors == jrnl->master.store_size_sectors)) {
-                    ESP_LOGE(TAG, "Journaling configuration inconsistent with found jrnl master record (record corrupted?)");
-                    err = ESP_ERR_INVALID_STATE;
-                    break;
-                }
-
-                if (user_cfg->replay_journal_after_mount) {
+                if (decision == JRNL_MASTER_DISCARD) {
+                    /* A power cut while the master sector is programmed leaves the magic and a
+                     * prefix of the new record. The file system is still there; rewrite an empty
+                     * master below instead of refusing the mount.
+                     */
+                    ESP_LOGW(TAG, "Journal master record does not validate (torn write?), discarding it");
+                } else if (user_cfg->replay_journal_after_mount) {
                     err = jrnl_replay(jrnl);
                     if (err != ESP_OK) {
                         ESP_LOGE(TAG, "Failed to replay stored journal log (0x%08X)", err);
@@ -797,6 +931,8 @@ esp_err_t jrnl_instance_create(const esp_jrnl_config_t *user_cfg,
             break;
         }
     } while (0);
+
+    free(master_sector);
 
     if (err != ESP_OK) {
         /* Release the instance only; bottom_bdl ownership stays with the caller on failure

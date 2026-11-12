@@ -514,6 +514,61 @@ TEST(jrnl_basic, jrnl_stop_replay)
     test_teardown();
 }
 
+TEST(jrnl_basic, jrnl_torn_master_mounts)
+{
+    test_setup();
+
+    wl_handle_t wl_handle;
+    TEST_ESP_OK(esp_jrnl_get_diskio_handle(s_jrnl_handle, &wl_handle));
+    const size_t sector_size = wl_sector_size(wl_handle);
+    const size_t part_size = wl_size(wl_handle);
+    TEST_ASSERT(sector_size > sizeof(esp_jrnl_master_t) + sizeof(uint32_t));
+
+    uint8_t *sector = calloc(1, sector_size);
+    TEST_ASSERT_NOT_NULL(sector);
+    TEST_ESP_OK(wl_read(wl_handle, part_size - sector_size, sector, sector_size));
+
+    esp_jrnl_master_t master;
+    memcpy(&master, sector, sizeof(master));
+    TEST_ASSERT_EQUAL_UINT32(JRNL_STORE_FORMAT_VERSION, master.format_version);
+    uint32_t crc = 0;
+    memcpy(&crc, sector + sizeof(master), sizeof(crc));
+    TEST_ASSERT_EQUAL_UINT32(esp_crc32_le(UINT32_MAX, (const uint8_t *)&master, sizeof(master)), crc);
+
+    /* Magic plus an erased tail: the program of the master sector was cut. */
+    memset(sector, 0xFF, sector_size);
+    const uint32_t magic = JRNL_STORE_MARKER;
+    memcpy(sector, &magic, sizeof(magic));
+    TEST_ESP_OK(wl_erase_range(wl_handle, part_size - sector_size, sector_size));
+    TEST_ESP_OK(wl_write(wl_handle, part_size - sector_size, sector, sector_size));
+    free(sector);
+
+    TEST_ESP_OK(esp_vfs_fat_spiflash_unmount_jrnl(&s_jrnl_handle, s_basepath));
+    test_mount_jrnl(false, false, false);
+    test_assert_jrnl_ready();
+
+    /* A finished record for a different sector size must still fail the mount. */
+    TEST_ESP_OK(esp_jrnl_get_diskio_handle(s_jrnl_handle, &wl_handle));
+    sector = calloc(1, sector_size);
+    TEST_ASSERT_NOT_NULL(sector);
+    TEST_ESP_OK(wl_read(wl_handle, part_size - sector_size, sector, sector_size));
+    memcpy(&master, sector, sizeof(master));
+    master.format_version = 2;
+    master.volume.disk_sector_size = (master.volume.disk_sector_size == 512) ? 1024 : 512;
+    memset(sector, 0, sector_size);
+    memcpy(sector, &master, sizeof(master));
+    TEST_ESP_OK(wl_erase_range(wl_handle, part_size - sector_size, sector_size));
+    TEST_ESP_OK(wl_write(wl_handle, part_size - sector_size, sector, sector_size));
+    free(sector);
+
+    TEST_ESP_OK(esp_vfs_fat_spiflash_unmount_jrnl(&s_jrnl_handle, s_basepath));
+    esp_jrnl_handle_t rejected = JRNL_INVALID_HANDLE;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, test_mount_jrnl_err(false, false, false, &rejected));
+
+    test_setup();
+    test_teardown();
+}
+
 TEST_GROUP_RUNNER(fs_journaling_basic)
 {
     RUN_TEST_CASE(jrnl_basic, jrnl_creation);
@@ -527,6 +582,7 @@ TEST_GROUP_RUNNER(fs_journaling_basic)
     RUN_TEST_CASE(jrnl_basic, direct_read_write);
     RUN_TEST_CASE(jrnl_basic, jrnl_start_write);
     RUN_TEST_CASE(jrnl_basic, jrnl_stop_replay);
+    RUN_TEST_CASE(jrnl_basic, jrnl_torn_master_mounts);
 }
 
 void app_main(void)

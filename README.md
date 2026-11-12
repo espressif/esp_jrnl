@@ -85,7 +85,7 @@ All the persistent journaling store info is available in the master record:
 ```c
 typedef struct {
     uint32_t jrnl_magic_mark;               /* journaling store master record identification stamp */
-    uint32_t format_version;                /* JRNL_STORE_FORMAT_VERSION (currently 2) */
+    uint32_t format_version;                /* JRNL_STORE_FORMAT_VERSION (currently 3; 2 still mounts) */
     uint32_t store_size_sectors;            /* size of journaling store in sectors */
     uint64_t store_volume_offset_sector;    /* index of the first journaling store sector within the volume */
     uint32_t next_free_sector;              /* next free block. Default = 0 (relative offset in the store space) */
@@ -169,9 +169,13 @@ device's reported granularities.
 > Note: component 1.1.0 introduces on-disk format version 2 (`JRNL_STORE_FORMAT_VERSION`).
 > The master record now carries an explicit `format_version`, fixed-width store geometry,
 > a 64-bit `store_volume_offset_sector`, and operation headers use 64-bit `target_sector`
-> plus an `op_type` (write or header-only erase). Unknown versions fail the mount sanity
-> check. A live 1.0.x in-place upgrade with an in-flight `TRANS_COMMIT` is **not supported**
-> — remount after a clean READY store, or format.
+> plus an `op_type` (write or header-only erase). Version 3 adds a CRC32 immediately after
+> the master struct in its sector. A version 2 record still mounts. A record whose magic
+> matches but which does not validate (a power cut during the program) is discarded and
+> the mount continues. A finished record for a different configuration, or an unknown
+> version that is fully programmed, still fails the mount. A live 1.0.x in-place upgrade
+> with an in-flight `TRANS_COMMIT` is **not supported** — remount after a clean READY
+> store, or format.
 
 A typical stack looks like this (any of the lower BDL devices could be replaced by an SDMMC,
 USB MSC or NAND-FTL BDL provider):
