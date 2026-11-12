@@ -1668,6 +1668,78 @@ static int vfs_fat_utime_jrnl(void *ctx, const char *path, const struct utimbuf 
 
     return res;
 }
+
+/* Metadata reads can trigger FatFS sync_window() when loading another sector.
+ * Commit on logical errors (e.g. ENOENT/EACCES) so flushed windows are not lost. */
+static int vfs_fat_stat_jrnl(void* ctx, const char * path, struct stat * st)
+{
+    vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    esp_jrnl_handle_t jrnl_handle = s_jrnl_handles[fat_ctx->fs.pdrv];
+
+    ESP_JRNL_CHECK_ERRNO(esp_jrnl_start(jrnl_handle), EBADF, -1);
+    int res = vfs_fat_stat(ctx, path, st);
+    const bool commit = (res == 0) || (errno != EIO);
+    ESP_JRNL_CHECK_ERRNO(esp_jrnl_stop(jrnl_handle, commit), EBADF, -1);
+
+    return res;
+}
+
+static int vfs_fat_access_jrnl(void* ctx, const char *path, int amode)
+{
+    vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    esp_jrnl_handle_t jrnl_handle = s_jrnl_handles[fat_ctx->fs.pdrv];
+
+    ESP_JRNL_CHECK_ERRNO(esp_jrnl_start(jrnl_handle), EBADF, -1);
+    int res = vfs_fat_access(ctx, path, amode);
+    const bool commit = (res == 0) || (errno != EIO);
+    ESP_JRNL_CHECK_ERRNO(esp_jrnl_stop(jrnl_handle, commit), EBADF, -1);
+
+    return res;
+}
+
+static DIR* vfs_fat_opendir_jrnl(void* ctx, const char* name)
+{
+    vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    esp_jrnl_handle_t jrnl_handle = s_jrnl_handles[fat_ctx->fs.pdrv];
+
+    if (esp_jrnl_start(jrnl_handle) != ESP_OK) {
+        errno = EBADF;
+        return NULL;
+    }
+    DIR* dir = vfs_fat_opendir(ctx, name);
+    const bool commit = (dir != NULL) || (errno != EIO);
+    if (esp_jrnl_stop(jrnl_handle, commit) != ESP_OK) {
+        if (dir != NULL) {
+            vfs_fat_closedir(ctx, dir);
+        }
+        errno = EBADF;
+        return NULL;
+    }
+    return dir;
+}
+
+static int vfs_fat_readdir_r_jrnl(void* ctx, DIR* pdir,
+                                  struct dirent* entry, struct dirent** out_dirent)
+{
+    vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    esp_jrnl_handle_t jrnl_handle = s_jrnl_handles[fat_ctx->fs.pdrv];
+
+    if (esp_jrnl_start(jrnl_handle) != ESP_OK) {
+        if (out_dirent != NULL) {
+            *out_dirent = NULL;
+        }
+        return EBADF;
+    }
+    int err = vfs_fat_readdir_r(ctx, pdir, entry, out_dirent);
+    const bool commit = (err != EIO);
+    if (esp_jrnl_stop(jrnl_handle, commit) != ESP_OK) {
+        if (out_dirent != NULL) {
+            *out_dirent = NULL;
+        }
+        return EBADF;
+    }
+    return err;
+}
 #endif //CONFIG_VFS_SUPPORT_DIR
 
 
@@ -1688,23 +1760,23 @@ static esp_err_t vfs_fat_get_default_api(esp_vfs_t *vfs)
     vfs->pwrite_p = &vfs_fat_pwrite_jrnl;
     vfs->open_p = &vfs_fat_open_jrnl;
     vfs->close_p = &vfs_fat_close_jrnl;
-    vfs->fstat_p = &vfs_fat_fstat;
+    vfs->fstat_p = &vfs_fat_fstat; /* reads in-memory FIL only; never touches disk */
     vfs->fcntl_p = &vfs_fat_fcntl;
     vfs->fsync_p = &vfs_fat_fsync_jrnl;
 #ifdef CONFIG_VFS_SUPPORT_DIR
-    vfs->stat_p = &vfs_fat_stat;
+    vfs->stat_p = &vfs_fat_stat_jrnl;
     vfs->link_p = &vfs_fat_link_jrnl;
     vfs->unlink_p = &vfs_fat_unlink_jrnl;
     vfs->rename_p = &vfs_fat_rename_jrnl;
-    vfs->opendir_p = &vfs_fat_opendir;
+    vfs->opendir_p = &vfs_fat_opendir_jrnl;
     vfs->closedir_p = &vfs_fat_closedir;
     vfs->readdir_p = &vfs_fat_readdir_jrnl;
-    vfs->readdir_r_p = &vfs_fat_readdir_r;
+    vfs->readdir_r_p = &vfs_fat_readdir_r_jrnl;
     vfs->seekdir_p = &vfs_fat_seekdir_jrnl;
     vfs->telldir_p = &vfs_fat_telldir;
     vfs->mkdir_p = &vfs_fat_mkdir_jrnl;
     vfs->rmdir_p = &vfs_fat_rmdir_jrnl;
-    vfs->access_p = &vfs_fat_access;
+    vfs->access_p = &vfs_fat_access_jrnl;
     vfs->truncate_p = &vfs_fat_truncate_jrnl;
     vfs->ftruncate_p = &vfs_fat_ftruncate_jrnl;
     vfs->utime_p = &vfs_fat_utime_jrnl;
