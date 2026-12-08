@@ -366,7 +366,12 @@ esp_err_t jrnl_replay(esp_jrnl_instance_t* inst_ptr)
     print_jrnl_instance(inst_ptr);
 #endif
 
-    assert(inst_ptr->master.status != ESP_JRNL_STATUS_FS_INIT && "Attempt to reply uninitialized journaling store!");
+    /* Direct I/O has no committed log. Callers must not replay that state. */
+    if (inst_ptr->master.status == ESP_JRNL_STATUS_FS_INIT) {
+        ESP_LOGE(TAG, "jrnl_replay: journal is in direct I/O, nothing to replay");
+        _lock_release(&inst_ptr->trans_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
 
     //clean possibly uncommitted transactions
     if (inst_ptr->master.status != ESP_JRNL_STATUS_TRANS_COMMIT) {
@@ -903,6 +908,13 @@ esp_err_t jrnl_instance_create(const esp_jrnl_config_t *user_cfg,
                      * master below instead of refusing the mount.
                      */
                     ESP_LOGW(TAG, "Journal master record does not validate (torn write?), discarding it");
+                } else if (jrnl->master.status == ESP_JRNL_STATUS_FS_DIRECT) {
+                    /* Formatting bypasses the journal. A reset in that window leaves a valid
+                     * direct-I/O master and no commit to apply. Replay aborts on this status;
+                     * rewrite an empty journal below and let the file system mount decide
+                     * whether the volume still needs a format.
+                     */
+                    ESP_LOGW(TAG, "Journal was left in direct I/O, discarding that session");
                 } else if (user_cfg->replay_journal_after_mount) {
                     err = jrnl_replay(jrnl);
                     if (err != ESP_OK) {
