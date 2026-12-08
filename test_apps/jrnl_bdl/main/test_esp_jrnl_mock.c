@@ -357,3 +357,38 @@ TEST_CASE("(jrnl-mock) 64-bit: >4GB device, byte offsets not truncated", "[jrnl]
     jr->ops->release(jr);
     TEST_ESP_OK(bottom->ops->release(bottom));
 }
+
+/*
+ * A reset during direct-I/O format leaves a valid FS_DIRECT master. Remount must not replay it.
+ */
+TEST_CASE("(jrnl-mock) remount a journal left in direct I/O", "[jrnl][bdl][mock][direct-io]")
+{
+    const size_t WR = 512;
+    const uint64_t DISK = 64u * 1024u;
+
+    esp_blockdev_handle_t bottom = mock_bdl_create(DISK, WR, WR, WR, /*ebw=*/false,
+                                                   /*win_base=*/0, /*win_size=*/(size_t)DISK);
+    TEST_ASSERT_NOT_NULL(bottom);
+
+    esp_jrnl_config_t cfg = ESP_JRNL_DEFAULT_CONFIG();
+    cfg.overwrite_existing = true;
+    cfg.store_size_sectors = 8;
+
+    esp_blockdev_handle_t jr = NULL;
+    TEST_ESP_OK(esp_jrnl_get_blockdev(bottom, &cfg, &jr));
+    bool direct = true;
+    TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_SET_DIRECT_IO, &direct));
+    esp_jrnl_trans_status_t status;
+    TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_GET_STATUS, &status));
+    TEST_ASSERT_EQUAL(ESP_JRNL_STATUS_FS_DIRECT, status);
+    jr->ops->release(jr);
+
+    cfg.overwrite_existing = false;
+    cfg.replay_journal_after_mount = true;
+    TEST_ESP_OK(esp_jrnl_get_blockdev(bottom, &cfg, &jr));
+    TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_GET_STATUS, &status));
+    TEST_ASSERT_EQUAL(ESP_JRNL_STATUS_TRANS_READY, status);
+
+    jr->ops->release(jr);
+    TEST_ESP_OK(bottom->ops->release(bottom));
+}
