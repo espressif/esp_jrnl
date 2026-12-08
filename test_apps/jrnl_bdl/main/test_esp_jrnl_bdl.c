@@ -648,9 +648,14 @@ TEST_CASE("(jrnl-bdl) FatFS over journaled BDL: implicit transactions", "[jrnl][
     TEST_ASSERT_EQUAL(FR_OK, f_mkfs(drv, &opt, work_area, FF_MAX_SS));
     free(work_area);
 
-    FATFS fs;
+    FATFS fs = {};
 #if FF_USE_DYN_BUFFER
-    fs.win = NULL;
+    fs.win = ff_memalloc(FF_MAX_SS);
+    TEST_ASSERT_NOT_NULL(fs.win);
+#endif
+#if FF_USE_LFN == 3
+    fs.lfnwork = ff_memalloc(FF_LFN_WORK_SIZE);
+    TEST_ASSERT_NOT_NULL(fs.lfnwork);
 #endif
     TEST_ASSERT_EQUAL(FR_OK, f_mount(&fs, drv, 1));
 
@@ -659,9 +664,10 @@ TEST_CASE("(jrnl-bdl) FatFS over journaled BDL: implicit transactions", "[jrnl][
     TEST_ESP_OK(stk.jrnl_bdl->ops->ioctl(stk.jrnl_bdl, ESP_JRNL_IOCTL_SET_DIRECT_IO, &direct));
 
     const char *payload = "hello-from-journaled-bdl";
-    FIL file;
+    FIL file = {};
 #if !FF_FS_TINY && FF_USE_DYN_BUFFER
-    file.buf = NULL;
+    file.buf = ff_memalloc(FF_MAX_SS);
+    TEST_ASSERT_NOT_NULL(file.buf);
 #endif
     UINT bw = 0;
 
@@ -680,6 +686,15 @@ TEST_CASE("(jrnl-bdl) FatFS over journaled BDL: implicit transactions", "[jrnl][
     TEST_ASSERT_EQUAL(FR_OK, f_close(&file));
 
     TEST_ASSERT_EQUAL(FR_OK, f_mount(0, drv, 0));
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+    ff_memfree(file.buf);
+#endif
+#if FF_USE_DYN_BUFFER
+    ff_memfree(fs.win);
+#endif
+#if FF_USE_LFN == 3
+    ff_memfree(fs.lfnwork);
+#endif
     ff_diskio_unregister(pdrv);
     ff_diskio_clear_pdrv_bdl(stk.jrnl_bdl);
 

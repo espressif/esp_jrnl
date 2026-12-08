@@ -24,7 +24,7 @@ extern "C" {
 #define JRNL_MAX_HANDLES                8   /* copies WL logic for now, see MAX_WL_HANDLES */
 #define JRNL_MIN_STORE_SIZE             3   /* minimum applicable journaling store size in sectors (master sec + header + data) */
 #define JRNL_STORE_MARKER      0x6A6B6C6D   /* journaling store identifier (first 32 bits of master sector) */
-#define JRNL_STORE_FORMAT_VERSION       2   /* on-disk master / operation-header layout (1.1.0+) */
+#define JRNL_STORE_FORMAT_VERSION       3   /* on-disk master carries a CRC (version 2 records still mount) */
 
 typedef int32_t esp_jrnl_handle_t;
 typedef esp_err_t (*diskio_read) (int32_t handle, size_t src_addr, void *dest, size_t size);

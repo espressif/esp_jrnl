@@ -52,7 +52,7 @@ typedef struct {
  */
 typedef struct {
     uint32_t jrnl_magic_mark;               /* journaling store master record identification stamp */
-    uint32_t format_version;                /* JRNL_STORE_FORMAT_VERSION; reject unknown versions on mount */
+    uint32_t format_version;                /* JRNL_STORE_FORMAT_VERSION. 2 = no CRC, 3 = CRC follows the struct */
     uint32_t store_size_sectors;            /* size of journaling store in sectors */
     uint64_t store_volume_offset_sector;    /* index of the first journaling store sector within the volume */
     uint32_t next_free_sector;              /* next free block. Default = 0 (relative offset in the store space) */

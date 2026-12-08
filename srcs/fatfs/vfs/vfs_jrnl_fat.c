@@ -72,6 +72,12 @@ typedef struct {
     char tmp_path_buf[FILENAME_MAX+3];  /* temporary buffer used to prepend drive name to the path */
     char tmp_path_buf2[FILENAME_MAX+3]; /* as above; used in functions which take two path arguments */
     uint32_t *flags; /* file descriptor flags, array of max_files size */
+#if FF_USE_DYN_BUFFER
+    uint8_t *heap_win; /* volume window; FATFS.win is a pointer in this configuration */
+#endif
+#if FF_USE_LFN == 3
+    void *heap_lfn; /* long-file-name work buffer owned by this context */
+#endif
 #ifdef CONFIG_VFS_SUPPORT_DIR
     struct vfs_fat_open_dirs open_dirs; /* list of open directory streams */
 #endif
@@ -215,9 +221,38 @@ static int fresult_to_errno(FRESULT fr)
     return ENOTSUP;
 }
 
+/* A temporary FIL, not one of the context slots, needs its own sector window. */
+static bool fil_prepare(FIL *file)
+{
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+    file->buf = ff_memalloc(FF_MAX_SS);
+    return file->buf != NULL;
+#else
+    (void) file;
+    return true;
+#endif
+}
+
+static void fil_release(FIL *file)
+{
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+    if (file != NULL) {
+        ff_memfree(file->buf);
+        file->buf = NULL;
+    }
+#endif
+    free(file);
+}
+
 static void file_cleanup(vfs_fat_ctx_t* ctx, int fd)
 {
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+    BYTE *sector_window = ctx->files[fd].buf;
+#endif
     memset(&ctx->files[fd], 0, sizeof(FIL));
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+    ctx->files[fd].buf = sector_window;
+#endif
 }
 
 /**
@@ -778,6 +813,12 @@ static int vfs_fat_link(void* ctx, const char* n1, const char* n2)
 
     memset(pf1, 0, sizeof(*pf1));
     memset(pf2, 0, sizeof(*pf2));
+    if (!fil_prepare(pf1) || !fil_prepare(pf2)) {
+        _lock_release(&fat_ctx->lock);
+        errno = ENOMEM;
+        ret = -1;
+        goto cleanup;
+    }
 
     res = f_open(pf1, n1, FA_READ | FA_OPEN_EXISTING);
     if (res != FR_OK) {
@@ -829,8 +870,8 @@ close_old:
 
 cleanup:
     free(buf);
-    free(pf2);
-    free(pf1);
+    fil_release(pf2);
+    fil_release(pf1);
     if (ret == 0 && res != FR_OK) {
         ESP_LOGD(TAG, "%s: fresult=%d", __func__, res);
         errno = fresult_to_errno(res);
@@ -1124,6 +1165,12 @@ static int vfs_fat_truncate(void* ctx, const char *path, off_t length)
         goto out;
     }
     memset(file, 0, sizeof(*file));
+    if (!fil_prepare(file)) {
+        _lock_release(&fat_ctx->lock);
+        errno = ENOMEM;
+        ret = -1;
+        goto out;
+    }
 
     res = f_open(file, path, FA_WRITE);
 
@@ -1209,7 +1256,7 @@ close:
     }
 
 out:
-    free(file);
+    fil_release(file);
     return ret;
 
 lseek_or_write_fail:
@@ -1529,9 +1576,13 @@ static struct dirent* vfs_fat_readdir_jrnl(void* ctx, DIR* pdir)
         return NULL;
     }
 
+    /* End of directory is a NULL result with errno left at 0. Canceling that read
+     * discards the transaction that made the directory entry visible. */
+    errno = 0;
     struct dirent* out_dirent = vfs_fat_readdir(ctx, pdir);
+    const bool read_ok = (out_dirent != NULL) || (errno == 0);
 
-    if (esp_jrnl_stop(jrnl_handle, out_dirent != NULL) != ESP_OK) {
+    if (esp_jrnl_stop(jrnl_handle, read_ok) != ESP_OK) {
         /* out_dirent points into the heap-allocated vfs_fat_dir_t
          * (its cur_dirent member), it is NOT a separately malloc'd block - must not be free()d */
         out_dirent = NULL;
@@ -1662,6 +1713,28 @@ static esp_err_t vfs_fat_get_default_api(esp_vfs_t *vfs)
     return ESP_OK;
 }
 
+static void vfs_fat_free_dyn_buffers(vfs_fat_ctx_t *fat_ctx)
+{
+#if FF_USE_DYN_BUFFER
+#if !FF_FS_TINY
+    for (size_t i = 0; i < fat_ctx->max_files; ++i) {
+        ff_memfree(fat_ctx->files[i].buf);
+        fat_ctx->files[i].buf = NULL;
+    }
+#endif
+    ff_memfree(fat_ctx->heap_win);
+    fat_ctx->heap_win = NULL;
+    fat_ctx->fs.win = NULL;
+#else
+    (void) fat_ctx;
+#endif
+#if FF_USE_LFN == 3
+    ff_memfree(fat_ctx->heap_lfn);
+    fat_ctx->heap_lfn = NULL;
+    fat_ctx->fs.lfnwork = NULL;
+#endif
+}
+
 esp_err_t vfs_fat_register_cfg_jrnl(const esp_vfs_fat_conf_t* conf, FATFS** out_fs)
 {
     size_t ctx = find_context_index_by_path(conf->base_path);
@@ -1701,6 +1774,37 @@ esp_err_t vfs_fat_register_cfg_jrnl(const esp_vfs_fat_conf_t* conf, FATFS** out_
     strlcpy(fat_ctx->fat_drive, conf->fat_drive, sizeof(fat_ctx->fat_drive) - 1);
     strlcpy(fat_ctx->base_path, conf->base_path, sizeof(fat_ctx->base_path) - 1);
 
+#if FF_USE_DYN_BUFFER
+    fat_ctx->heap_win = ff_memalloc(FF_MAX_SS);
+    if (fat_ctx->heap_win == NULL) {
+        free(fat_ctx->flags);
+        free(fat_ctx);
+        return ESP_ERR_NO_MEM;
+    }
+    fat_ctx->fs.win = fat_ctx->heap_win;
+#if !FF_FS_TINY
+    for (size_t i = 0; i < max_files; ++i) {
+        fat_ctx->files[i].buf = ff_memalloc(FF_MAX_SS);
+        if (fat_ctx->files[i].buf == NULL) {
+            vfs_fat_free_dyn_buffers(fat_ctx);
+            free(fat_ctx->flags);
+            free(fat_ctx);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+#endif
+#endif
+#if FF_USE_LFN == 3
+    fat_ctx->heap_lfn = ff_memalloc(FF_LFN_WORK_SIZE);
+    if (fat_ctx->heap_lfn == NULL) {
+        vfs_fat_free_dyn_buffers(fat_ctx);
+        free(fat_ctx->flags);
+        free(fat_ctx);
+        return ESP_ERR_NO_MEM;
+    }
+    fat_ctx->fs.lfnwork = fat_ctx->heap_lfn;
+#endif
+
     esp_vfs_t vfs;
     esp_err_t err = vfs_fat_get_default_api(&vfs);
     if (err == ESP_OK) {
@@ -1708,6 +1812,7 @@ esp_err_t vfs_fat_register_cfg_jrnl(const esp_vfs_fat_conf_t* conf, FATFS** out_
     }
 
     if (err != ESP_OK) {
+        vfs_fat_free_dyn_buffers(fat_ctx);
         free(fat_ctx->flags);
         free(fat_ctx);
         return err;
@@ -1739,13 +1844,7 @@ esp_err_t vfs_fat_unregister_path_jrnl(const char* base_path)
     }
     _lock_close(&fat_ctx->lock);
 
-#if !FF_FS_TINY && FF_USE_DYN_BUFFER
-    for (size_t i = 0; i < fat_ctx->max_files; ++i) {
-        if (fat_ctx->files[i].buf != NULL) {
-            ff_memfree(fat_ctx->files[i].buf);
-        }
-    }
-#endif
+    vfs_fat_free_dyn_buffers(fat_ctx);
     free(fat_ctx->flags);
     free(fat_ctx);
     s_fat_ctxs[ctx] = NULL;
