@@ -593,6 +593,50 @@ TEST(jrnl_basic, jrnl_torn_master_mounts)
     test_teardown();
 }
 
+TEST(jrnl_basic, jrnl_read_last_filesystem_sector)
+{
+    test_setup();
+
+    esp_jrnl_instance_t* inst_ptr = s_jrnl_instance_ptrs[s_jrnl_handle];
+    TEST_ASSERT_NOT_NULL(inst_ptr);
+    size_t sector_size = inst_ptr->master.volume.disk_sector_size;
+    TEST_ASSERT(sector_size > 0);
+    TEST_ASSERT(inst_ptr->master.store_volume_offset_sector >= 2);
+
+    s_buf_write = (uint8_t*)calloc(1, sector_size);
+    s_buf_read = (uint8_t*)calloc(2, sector_size);
+    TEST_ASSERT_NOT_NULL(s_buf_write);
+    TEST_ASSERT_NOT_NULL(s_buf_read);
+
+    const uint32_t store_offset = (uint32_t)inst_ptr->master.store_volume_offset_sector;
+    const uint32_t last_fs_sector = store_offset - 1;
+
+    memset(s_buf_write, 0xA5, sector_size);
+    TEST_ESP_OK(esp_jrnl_start(s_jrnl_handle));
+    TEST_ESP_OK(esp_jrnl_write(s_jrnl_handle, s_buf_write, last_fs_sector, 1));
+    TEST_ESP_OK(esp_jrnl_stop(s_jrnl_handle, true));
+
+    /* Last sector (single and multi-sector ending at store boundary) must succeed. */
+    TEST_ESP_OK(esp_jrnl_read(s_jrnl_handle, last_fs_sector, s_buf_read, 1));
+    TEST_ASSERT_EACH_EQUAL_HEX8(0xA5, s_buf_read, sector_size);
+
+    memset(s_buf_read, 0, 2 * sector_size);
+    TEST_ESP_OK(esp_jrnl_read(s_jrnl_handle, last_fs_sector - 1, s_buf_read, 2));
+    TEST_ASSERT_EACH_EQUAL_HEX8(0xA5, s_buf_read + sector_size, sector_size);
+
+    /* Crossing into the store, starting at the store, 32-bit wrap, and zero count fail. */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE,
+                      esp_jrnl_read(s_jrnl_handle, last_fs_sector, s_buf_read, 2));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE,
+                      esp_jrnl_read(s_jrnl_handle, store_offset, s_buf_read, 1));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE,
+                      esp_jrnl_read(s_jrnl_handle, UINT32_MAX, s_buf_read, 2));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_jrnl_read(s_jrnl_handle, last_fs_sector, s_buf_read, 0));
+
+    test_teardown();
+}
+
 TEST_GROUP_RUNNER(fs_journaling_basic)
 {
     RUN_TEST_CASE(jrnl_basic, jrnl_creation);
@@ -607,6 +651,7 @@ TEST_GROUP_RUNNER(fs_journaling_basic)
     RUN_TEST_CASE(jrnl_basic, jrnl_start_write);
     RUN_TEST_CASE(jrnl_basic, jrnl_stop_replay);
     RUN_TEST_CASE(jrnl_basic, jrnl_torn_master_mounts);
+    RUN_TEST_CASE(jrnl_basic, jrnl_read_last_filesystem_sector);
 }
 
 void app_main(void)
