@@ -49,24 +49,18 @@ static void test_setup_jrnl(esp_jrnl_config_t* jrnl_config)
             .max_files = 5
     };
 
-    esp_jrnl_config_t* jrnl_config_def = NULL;
+    esp_jrnl_config_t jrnl_config_def = ESP_JRNL_DEFAULT_CONFIG();
 
     if (jrnl_config == NULL) {
-        jrnl_config_def = (esp_jrnl_config_t*)malloc(sizeof(esp_jrnl_config_t));
-        TEST_ASSERT(jrnl_config_def != NULL);
-
-        jrnl_config_def->store_size_sectors = 32;
-        jrnl_config_def->replay_journal_after_mount = false;
-        jrnl_config_def->overwrite_existing = true;
-        jrnl_config_def->force_fs_format = true;
-
-        jrnl_config = jrnl_config_def;
+        jrnl_config_def.store_size_sectors = 32;
+        jrnl_config_def.replay_journal_after_mount = false;
+        jrnl_config_def.overwrite_existing = true;
+        jrnl_config_def.force_fs_format = true;
+        jrnl_config = &jrnl_config_def;
     }
 
     ESP_LOGV(TAG, "test_setup_jrnl: esp_vfs_fat_spiflash_mount_rw_wl_jrnl(%s, %s)", s_basepath, s_partlabel);
     TEST_ESP_OK(esp_vfs_fat_spiflash_mount_jrnl(s_basepath, s_partlabel, &mount_config, jrnl_config, &s_jrnl_handle));
-
-    free(jrnl_config_def);
 }
 
 static void test_teardown_jrnl(void)
@@ -560,6 +554,118 @@ TEST(jrnl_vfs_fat, jrnl_create_nocommit)
     test_teardown_no_jrnl();
 }
 
+/* Force FatFS sync_window() across distinct directory sectors with implicit
+ * transactions disabled. f_close() rewrites a FA_MODIFIED directory entry, so
+ * each new file is looked up again before close(). A cancelled flush is absent. */
+TEST(jrnl_vfs_fat, jrnl_metadata_after_create)
+{
+    esp_jrnl_config_t cfg = ESP_JRNL_DEFAULT_CONFIG();
+    cfg.overwrite_existing = true;
+    cfg.replay_journal_after_mount = false;
+    cfg.force_fs_format = true;
+    cfg.implicit_transactions = false;
+    test_setup_jrnl(&cfg);
+
+    char dir_a[64];
+    char dir_b[64];
+    char path_a[96];
+    char path_b[96];
+    char missing_b[96];
+    snprintf(dir_a, sizeof(dir_a), "%s/dir_a", s_basepath);
+    snprintf(dir_b, sizeof(dir_b), "%s/dir_b", s_basepath);
+    snprintf(path_b, sizeof(path_b), "%s/target.txt", dir_b);
+    snprintf(missing_b, sizeof(missing_b), "%s/missing.txt", dir_b);
+
+    TEST_ASSERT_EQUAL(0, mkdir(dir_a, 0755));
+    TEST_ASSERT_EQUAL(0, mkdir(dir_b, 0755));
+    int fd = open(path_b, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    TEST_ASSERT_NOT_EQUAL(-1, fd);
+    TEST_ASSERT_EQUAL(0, close(fd));
+
+    struct stat f_stat;
+
+    /* 1. stat(): dirty dir_a sector, then probe dir_b (ENOENT must still commit flush). */
+    snprintf(path_a, sizeof(path_a), "%s/f_stat1.txt", dir_a);
+    fd = open(path_a, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    TEST_ASSERT_NOT_EQUAL(-1, fd);
+    TEST_ASSERT_EQUAL(-1, stat(missing_b, &f_stat));
+    TEST_ASSERT_EQUAL(ENOENT, errno);
+    TEST_ASSERT_EQUAL(0, stat(path_a, &f_stat));
+    TEST_ASSERT_EQUAL(0, fstat(fd, &f_stat));
+    TEST_ASSERT_EQUAL(0, close(fd));
+
+    snprintf(path_a, sizeof(path_a), "%s/f_stat2.txt", dir_a);
+    fd = open(path_a, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    TEST_ASSERT_NOT_EQUAL(-1, fd);
+    TEST_ASSERT_EQUAL(0, stat(path_b, &f_stat));
+    TEST_ASSERT_EQUAL(0, stat(path_a, &f_stat));
+    TEST_ASSERT_EQUAL(0, close(fd));
+
+    /* 2. access(): dirty dir_a sector, then probe dir_b (ENOENT and existing). */
+    snprintf(path_a, sizeof(path_a), "%s/f_acc1.txt", dir_a);
+    fd = open(path_a, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    TEST_ASSERT_NOT_EQUAL(-1, fd);
+    TEST_ASSERT_EQUAL(-1, access(missing_b, F_OK));
+    TEST_ASSERT_EQUAL(ENOENT, errno);
+    TEST_ASSERT_EQUAL(0, stat(path_a, &f_stat));
+    TEST_ASSERT_EQUAL(0, close(fd));
+
+    snprintf(path_a, sizeof(path_a), "%s/f_acc2.txt", dir_a);
+    fd = open(path_a, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    TEST_ASSERT_NOT_EQUAL(-1, fd);
+    TEST_ASSERT_EQUAL(0, access(path_b, F_OK));
+    TEST_ASSERT_EQUAL(0, stat(path_a, &f_stat));
+    TEST_ASSERT_EQUAL(0, close(fd));
+
+    /* 3. opendir() + readdir_r(): dirty dir_a sector, then traverse dir_b. */
+    snprintf(path_a, sizeof(path_a), "%s/f_odir1.txt", dir_a);
+    fd = open(path_a, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    TEST_ASSERT_NOT_EQUAL(-1, fd);
+    TEST_ASSERT_NULL(opendir(missing_b));
+    TEST_ASSERT_EQUAL(ENOENT, errno);
+    TEST_ASSERT_EQUAL(0, stat(path_a, &f_stat));
+    TEST_ASSERT_EQUAL(0, close(fd));
+
+    snprintf(path_a, sizeof(path_a), "%s/f_odir2.txt", dir_a);
+    fd = open(path_a, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    TEST_ASSERT_NOT_EQUAL(-1, fd);
+    DIR *dir = opendir(dir_b);
+    TEST_ASSERT_NOT_NULL(dir);
+    TEST_ASSERT_EQUAL(0, stat(path_a, &f_stat));
+    TEST_ASSERT_EQUAL(0, close(fd));
+
+    snprintf(path_a, sizeof(path_a), "%s/f_rdir.txt", dir_a);
+    fd = open(path_a, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    TEST_ASSERT_NOT_EQUAL(-1, fd);
+    struct dirent entry;
+    struct dirent *res = NULL;
+    TEST_ASSERT_EQUAL(0, readdir_r(dir, &entry, &res));
+    TEST_ASSERT_NOT_NULL(res);
+    TEST_ASSERT_EQUAL(0, stat(path_a, &f_stat));
+    TEST_ASSERT_EQUAL(0, closedir(dir));
+    TEST_ASSERT_EQUAL(0, close(fd));
+
+    /* Remount confirms the same names survive unmount. */
+    test_teardown_jrnl();
+    cfg.overwrite_existing = false;
+    cfg.force_fs_format = false;
+    cfg.replay_journal_after_mount = true;
+    test_setup_jrnl(&cfg);
+
+    const char *created[] = {
+        "f_stat1.txt", "f_stat2.txt",
+        "f_acc1.txt",  "f_acc2.txt",
+        "f_odir1.txt", "f_odir2.txt",
+        "f_rdir.txt",
+    };
+    for (size_t i = 0; i < sizeof(created) / sizeof(created[0]); ++i) {
+        snprintf(path_a, sizeof(path_a), "%s/%s", dir_a, created[i]);
+        TEST_ASSERT_EQUAL(0, stat(path_a, &f_stat));
+    }
+
+    test_teardown_jrnl();
+}
+
 TEST_GROUP_RUNNER(fs_journaling_vfs)
 {
     RUN_TEST_CASE(jrnl_vfs_fat, jrnl_create_file);
@@ -570,6 +676,7 @@ TEST_GROUP_RUNNER(fs_journaling_vfs)
     RUN_TEST_CASE(jrnl_vfs_fat, jrnl_utime);
     RUN_TEST_CASE(jrnl_vfs_fat, jrnl_mkdir_rmdir);
     RUN_TEST_CASE(jrnl_vfs_fat, jrnl_opendir_readdir);
+    RUN_TEST_CASE(jrnl_vfs_fat, jrnl_metadata_after_create);
     RUN_TEST_CASE(jrnl_vfs_fat, jrnl_fcntl);
 }
 
