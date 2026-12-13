@@ -1340,13 +1340,23 @@ esp_err_t jrnl_log_read(esp_jrnl_instance_t *inst_ptr,
         return ESP_ERR_INVALID_ARG;
     }
 
+    if (src_addr > UINT64_MAX - len) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    /* Hold trans_lock across both the bottom read and overlay so a concurrent
+     * COMMIT/CANCEL/replay cannot race the base read or swap the transaction. */
+    _lock_acquire(&inst_ptr->trans_lock);
+
     esp_err_t err = jrnl_read_raw(inst_ptr, src_addr, dest, len);
     if (err != ESP_OK) {
+        _lock_release(&inst_ptr->trans_lock);
         return err;
     }
 
     if (inst_ptr->master.status != ESP_JRNL_STATUS_TRANS_OPEN ||
         inst_ptr->master.next_free_sector == 0) {
+        _lock_release(&inst_ptr->trans_lock);
         return ESP_OK;
     }
 
@@ -1356,10 +1366,9 @@ esp_err_t jrnl_log_read(esp_jrnl_instance_t *inst_ptr,
 
     uint8_t *header = (uint8_t *)calloc(1, sector_size);
     if (header == NULL) {
+        _lock_release(&inst_ptr->trans_lock);
         return ESP_ERR_NO_MEM;
     }
-
-    _lock_acquire(&inst_ptr->trans_lock);
 
     uint32_t oper_sector_index = 0;
     uint8_t *data = NULL;
@@ -1375,6 +1384,13 @@ esp_err_t jrnl_log_read(esp_jrnl_instance_t *inst_ptr,
         if (crc32_header != oper_header->crc32_header) {
             err = ESP_ERR_INVALID_CRC;
             ESP_LOGE(TAG, "jrnl_log_read - operation header checksum mismatch");
+            break;
+        }
+
+        if (oper_header->header.op_type != ESP_JRNL_OP_ERASE &&
+            oper_header->header.op_type != ESP_JRNL_OP_WRITE) {
+            err = ESP_ERR_INVALID_STATE;
+            ESP_LOGE(TAG, "jrnl_log_read - unknown operation type %" PRIu32, oper_header->header.op_type);
             break;
         }
 
@@ -1400,12 +1416,6 @@ esp_err_t jrnl_log_read(esp_jrnl_instance_t *inst_ptr,
             memset(dest + dest_off, erase_val, ov_len);
             oper_sector_index += 1;
             continue;
-        }
-
-        if (oper_header->header.op_type != ESP_JRNL_OP_WRITE) {
-            err = ESP_ERR_INVALID_STATE;
-            ESP_LOGE(TAG, "jrnl_log_read - unknown operation type %" PRIu32, oper_header->header.op_type);
-            break;
         }
 
         if (op_bytes > SIZE_MAX) {

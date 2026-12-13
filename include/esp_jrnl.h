@@ -296,9 +296,11 @@ esp_err_t esp_jrnl_write(const esp_jrnl_handle_t handle, const uint8_t *buff, co
  *
  * @return
  *      - ESP_OK on success
- *      - ESP_ERR_INVALID_ARG if 'dest' is NULL
+ *      - ESP_ERR_INVALID_ARG if 'dest' is NULL or 'count' is 0
  *      - ESP_ERR_INVALID_SIZE if the operation is out of bounds
- *      - errors from jrnl_check_handle() or jrnl_read_raw()
+ *      - ESP_ERR_NO_MEM if overlay buffer allocation fails during an open transaction
+ *      - ESP_ERR_INVALID_CRC or ESP_ERR_INVALID_STATE if an open-transaction record is corrupt
+ *      - errors from jrnl_check_handle() or the underlying device read
  */
 esp_err_t esp_jrnl_read(const esp_jrnl_handle_t handle, const uint32_t sector, uint8_t *dest, const uint32_t count);
 

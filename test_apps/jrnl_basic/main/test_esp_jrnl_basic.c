@@ -314,9 +314,33 @@ TEST(jrnl_basic, jrnl_mount_unmount)
     size_t test_target_sector = 12;
     test_memset_pattern(buff_pattern, sizeof(buff_pattern), s_buf_write, sector_size);
 
+    /* Seed a distinct committed baseline so read-your-writes cannot pass on stale flash
+     * left behind by an earlier run. */
+    memset(s_buf_read, 0x55, sector_size);
+    TEST_ESP_OK(esp_jrnl_start(s_jrnl_handle));
+    TEST_ESP_OK(esp_jrnl_write(s_jrnl_handle, s_buf_read, test_target_sector, 1));
+    TEST_ESP_OK(esp_jrnl_stop(s_jrnl_handle, true));
+
+    /* Read-your-writes: uncommitted data is visible before commit and disappears on cancel. */
     TEST_ESP_OK(esp_jrnl_start(s_jrnl_handle));
     TEST_ESP_OK(esp_jrnl_write(s_jrnl_handle, s_buf_write, test_target_sector, 1));
+    memset(s_buf_read, 0, sector_size);
+    TEST_ESP_OK(esp_jrnl_read(s_jrnl_handle, test_target_sector, s_buf_read, 1));
+    TEST_ASSERT(memcmp(s_buf_read, s_buf_write, sector_size) == 0);
+    TEST_ESP_OK(esp_jrnl_stop(s_jrnl_handle, false));
+    memset(s_buf_read, 0, sector_size);
+    TEST_ESP_OK(esp_jrnl_read(s_jrnl_handle, test_target_sector, s_buf_read, 1));
+    TEST_ASSERT_EACH_EQUAL_HEX8(0x55, s_buf_read, sector_size);
+    test_assert_jrnl_ready();
+
+    /* Commit persists the write to the bottom volume. */
+    TEST_ESP_OK(esp_jrnl_start(s_jrnl_handle));
+    TEST_ESP_OK(esp_jrnl_write(s_jrnl_handle, s_buf_write, test_target_sector, 1));
+    memset(s_buf_read, 0, sector_size);
+    TEST_ESP_OK(esp_jrnl_read(s_jrnl_handle, test_target_sector, s_buf_read, 1));
+    TEST_ASSERT(memcmp(s_buf_read, s_buf_write, sector_size) == 0);
     TEST_ESP_OK(esp_jrnl_stop(s_jrnl_handle, true));
+    memset(s_buf_read, 0, sector_size);
     TEST_ESP_OK(esp_jrnl_read(s_jrnl_handle, test_target_sector, s_buf_read, 1));
     TEST_ASSERT(memcmp(s_buf_read, s_buf_write, sector_size) == 0);
     test_assert_jrnl_ready();

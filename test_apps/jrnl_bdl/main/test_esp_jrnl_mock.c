@@ -29,6 +29,9 @@
 #include <string.h>
 #include <inttypes.h>
 #include "unity.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_blockdev.h"
 #include "esp_jrnl.h"
@@ -51,6 +54,10 @@ typedef struct {
     uint64_t last_write_addr;
     uint64_t last_read_addr;
     uint64_t last_erase_addr;
+    /* optional one-shot post-erase hook for concurrency tests (fires when start == on_erase_addr) */
+    void (*on_erase)(uint64_t start, size_t len, void *ctx);
+    void *on_erase_ctx;
+    uint64_t on_erase_addr;
 } mock_bdl_t;
 
 static inline mock_bdl_t *MOCK(esp_blockdev_handle_t dev)
@@ -108,6 +115,12 @@ static esp_err_t mock_erase(esp_blockdev_handle_t dev, uint64_t start, size_t le
     m->last_erase_addr = start;
     if (win_contains(m, start, len)) {
         memset(m->win + (start - m->win_base), MOCK_ERASED_VAL, len);
+    }
+    if (m->on_erase != NULL && start == m->on_erase_addr) {
+        void (*hook)(uint64_t, size_t, void *) = m->on_erase;
+        void *ctx = m->on_erase_ctx;
+        m->on_erase = NULL;
+        hook(start, len, ctx);
     }
     return ESP_OK;
 }
@@ -389,6 +402,145 @@ TEST_CASE("(jrnl-mock) remount a journal left in direct I/O", "[jrnl][bdl][mock]
     TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_GET_STATUS, &status));
     TEST_ASSERT_EQUAL(ESP_JRNL_STATUS_TRANS_READY, status);
 
+    jr->ops->release(jr);
+    TEST_ESP_OK(bottom->ops->release(bottom));
+}
+
+typedef struct {
+    esp_blockdev_handle_t jr;
+    uint64_t addr;
+    size_t len;
+    uint8_t *buf;
+    esp_err_t err;
+    SemaphoreHandle_t erase_entered;
+    SemaphoreHandle_t done;
+    volatile bool hook_fired;
+} read_replay_race_ctx_t;
+
+static void on_replay_erase_hook(uint64_t start, size_t len, void *arg)
+{
+    (void)start;
+    (void)len;
+    read_replay_race_ctx_t *ctx = (read_replay_race_ctx_t *)arg;
+    ctx->hook_fired = true;
+    /* Wake the reader right after the target sector was erased to 0xFF and before
+     * jrnl_replay() writes the committed data back to the bottom device. */
+    xSemaphoreGive(ctx->erase_entered);
+    vTaskDelay(pdMS_TO_TICKS(50));
+}
+
+static void read_replay_race_task(void *arg)
+{
+    read_replay_race_ctx_t *ctx = (read_replay_race_ctx_t *)arg;
+    xSemaphoreTake(ctx->erase_entered, portMAX_DELAY);
+    ctx->err = ctx->jr->ops->read(ctx->jr, ctx->buf, ctx->len, ctx->addr, ctx->len);
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
+
+/*
+ * Verify open-transaction read overlay semantics (last-write-wins, partial multi-sector
+ * overlap, erase overlay, cancel rollback) and that a concurrent read racing jrnl_replay()
+ * blocks on trans_lock instead of reading erased 0xFF flash mid-replay.
+ */
+TEST_CASE("(jrnl-mock) read-your-writes overlay and read vs replay serialization", "[jrnl][bdl][mock][read]")
+{
+    const size_t WR = 512;
+    const size_t ER = 4096;
+    const uint64_t DISK = 64u * 1024u;
+
+    esp_blockdev_handle_t bottom = mock_bdl_create(DISK, WR, WR, ER, /*ebw=*/true,
+                                                   /*win_base=*/0, /*win_size=*/(size_t)DISK);
+    TEST_ASSERT_NOT_NULL(bottom);
+    mock_bdl_t *m = MOCK(bottom);
+
+    esp_jrnl_config_t cfg = ESP_JRNL_DEFAULT_CONFIG();
+    cfg.overwrite_existing = true;
+    cfg.store_size_sectors = 8; /* 8 * 4 KiB = 32 KiB store, 32 KiB FS */
+
+    esp_blockdev_handle_t jr = NULL;
+    TEST_ESP_OK(esp_jrnl_get_blockdev(bottom, &cfg, &jr));
+    TEST_ASSERT_NOT_NULL(jr);
+
+    const uint64_t target_a = 1u * ER;
+    const uint64_t target_b = 2u * ER;
+
+    uint8_t *wbuf = malloc(ER);
+    uint8_t *rbuf = malloc(2u * ER);
+    TEST_ASSERT_NOT_NULL(wbuf);
+    TEST_ASSERT_NOT_NULL(rbuf);
+
+    /* Seed distinct committed baselines in target_a (0x33) and target_b (0x44). */
+    TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_TRANS_START, NULL));
+    memset(wbuf, 0x33, ER);
+    TEST_ESP_OK(jr->ops->write(jr, wbuf, target_a, ER));
+    memset(wbuf, 0x44, ER);
+    TEST_ESP_OK(jr->ops->write(jr, wbuf, target_b, ER));
+    TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_TRANS_COMMIT, NULL));
+
+    /* Open transaction: overwrite target_a twice (0x11 then 0x22) -> last write wins,
+     * and a multi-sector read spanning [target_a, target_b] mixes overlay + bottom data. */
+    TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_TRANS_START, NULL));
+    memset(wbuf, 0x11, ER);
+    TEST_ESP_OK(jr->ops->write(jr, wbuf, target_a, ER));
+    memset(wbuf, 0x22, ER);
+    TEST_ESP_OK(jr->ops->write(jr, wbuf, target_a, ER));
+
+    memset(rbuf, 0, 2u * ER);
+    TEST_ESP_OK(jr->ops->read(jr, rbuf, 2u * ER, target_a, 2u * ER));
+    TEST_ASSERT_EACH_EQUAL_HEX8(0x22, rbuf, ER);
+    TEST_ASSERT_EACH_EQUAL_HEX8(0x44, rbuf + ER, ER);
+
+    /* Erase target_a in the same open transaction -> read sees erased value (0xFF). */
+    TEST_ESP_OK(jr->ops->erase(jr, target_a, ER));
+    memset(rbuf, 0, ER);
+    TEST_ESP_OK(jr->ops->read(jr, rbuf, ER, target_a, ER));
+    TEST_ASSERT_EACH_EQUAL_HEX8(MOCK_ERASED_VAL, rbuf, ER);
+
+    /* Cancel discards both the writes and erase; baseline returns. */
+    TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_TRANS_CANCEL, NULL));
+    memset(rbuf, 0, 2u * ER);
+    TEST_ESP_OK(jr->ops->read(jr, rbuf, 2u * ER, target_a, 2u * ER));
+    TEST_ASSERT_EACH_EQUAL_HEX8(0x33, rbuf, ER);
+    TEST_ASSERT_EACH_EQUAL_HEX8(0x44, rbuf + ER, ER);
+
+    /* Concurrency check: race a read against jrnl_replay()'s erase + write on target_a. */
+    TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_TRANS_START, NULL));
+    memset(wbuf, 0x77, ER);
+    TEST_ESP_OK(jr->ops->write(jr, wbuf, target_a, ER));
+
+    read_replay_race_ctx_t rctx = {
+        .jr = jr,
+        .addr = target_a,
+        .len = ER,
+        .buf = rbuf,
+        .err = ESP_FAIL,
+        .erase_entered = xSemaphoreCreateBinary(),
+        .done = xSemaphoreCreateBinary(),
+        .hook_fired = false,
+    };
+    TEST_ASSERT_NOT_NULL(rctx.erase_entered);
+    TEST_ASSERT_NOT_NULL(rctx.done);
+    memset(rbuf, 0, ER);
+
+    BaseType_t created = xTaskCreate(read_replay_race_task, "jrnl_rd_race", 4096,
+                                     &rctx, uxTaskPriorityGet(NULL) + 1, NULL);
+    TEST_ASSERT_EQUAL(pdPASS, created);
+
+    m->on_erase_addr = target_a;
+    m->on_erase_ctx = &rctx;
+    m->on_erase = on_replay_erase_hook;
+
+    TEST_ESP_OK(jr->ops->ioctl(jr, ESP_JRNL_IOCTL_TRANS_COMMIT, NULL));
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(rctx.done, pdMS_TO_TICKS(5000)));
+    TEST_ASSERT_TRUE(rctx.hook_fired);
+    TEST_ESP_OK(rctx.err);
+    TEST_ASSERT_EACH_EQUAL_HEX8(0x77, rbuf, ER);
+
+    vSemaphoreDelete(rctx.erase_entered);
+    vSemaphoreDelete(rctx.done);
+    free(wbuf);
+    free(rbuf);
     jr->ops->release(jr);
     TEST_ESP_OK(bottom->ops->release(bottom));
 }
